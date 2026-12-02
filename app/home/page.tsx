@@ -11,6 +11,8 @@ const HIGHLIGHT_STYLE = { fill: "#e9b44c", "fill-opacity": "0.3", "mix-blend-mod
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type Rendition = any
+// The slice of epub.js's Contents (one per rendered chapter iframe) we use
+type EpubContents = { window?: Window; cfiFromRange?: (range: Range) => string }
 
 // ── Themes ───────────────────────────────────────────────────────────────────
 type Theme = "sepia" | "dark"
@@ -100,8 +102,27 @@ function audioUrl(entry: DictEntry): string | null {
 
 const DICT_CACHE_PREFIX = "dict_v1_"
 
-async function fetchDefinition(word: string): Promise<DictEntry | null> {
-  const cacheKey = DICT_CACHE_PREFIX + word.toLowerCase()
+// Turn a raw selection into a dictionary headword. Books use typographic
+// apostrophes (’) which the old ASCII-only filter silently deleted ("don’t" →
+// "dont" → not found), and selections often carry punctuation or a possessive.
+//   "Absurd," → "absurd"   "don’t" → "don't"   "Clamence’s" → "clamence"
+function normalizeWord(text: string): string {
+  const first = text.trim().split(/\s+/)[0] ?? ""
+  return first
+    .normalize("NFC")
+    .replace(/[‘’ʼ′]/g, "'")       // curly/modifier apostrophes → '
+    .replace(/[­​-‍﻿]/g, "")       // soft hyphens, zero-width chars
+    .replace(/^[^\p{L}]+|[^\p{L}]+$/gu, "")            // leading/trailing punctuation
+    .replace(/'s$/i, "")                               // possessive
+    .replace(/[^\p{L}'-]/gu, "")
+    .toLowerCase()
+}
+
+type DefineResult = DictEntry | "not-found" | "error"
+
+async function fetchDefinition(word: string): Promise<DefineResult> {
+  if (!word) return "not-found"
+  const cacheKey = DICT_CACHE_PREFIX + word
   try {
     const cached = localStorage.getItem(cacheKey)
     if (cached) return JSON.parse(cached) as DictEntry
@@ -109,26 +130,37 @@ async function fetchDefinition(word: string): Promise<DictEntry | null> {
 
   try {
     const res = await fetch(`/api/define?word=${encodeURIComponent(word)}`)
-    if (!res.ok) return null
+    // 404/400 = the word genuinely isn't in the dictionary; anything else is
+    // a lookup failure (dictionary down, rate-limited, offline) worth retrying.
+    if (res.status === 404 || res.status === 400) return "not-found"
+    if (!res.ok) return "error"
     const entry: DictEntry | null = await res.json()
-    if (entry) {
-      try { localStorage.setItem(cacheKey, JSON.stringify(entry)) } catch { /* storage full */ }
-    }
+    if (!entry) return "not-found"
+    try { localStorage.setItem(cacheKey, JSON.stringify(entry)) } catch { /* storage full */ }
     return entry
-  } catch { return null }
+  } catch { return "error" }
 }
 
 // ── Selection action bar ──────────────────────────────────────────────────────
-function SelectionBar({ text, onDefine, onSave, onNote, onCopy, onDismiss }: {
+function SelectionBar({ text, onDefine, onSave, onNote, onCopy, onDismiss, onTouch }: {
   text: string
   onDefine: () => void
   onSave: () => void
   onNote: () => void
   onCopy: () => void
   onDismiss: () => void
+  onTouch: () => void
 }) {
   return (
-    <div style={{
+    <div
+      // Tapping the bar can collapse the selection inside the book iframe
+      // (iOS does this). onTouch tells the selection poller to hold the bar
+      // open for a moment so the tap still lands on the button.
+      onPointerDown={onTouch}
+      onTouchStart={onTouch}
+      // Keep focus (and the selection) in the book on desktop clicks.
+      onMouseDown={e => e.preventDefault()}
+      style={{
       position: "fixed", bottom: 80, left: "50%", transform: "translateX(-50%)",
       zIndex: 9998, display: "flex", alignItems: "center", gap: 0,
       background: "#2d2017", borderRadius: 10,
@@ -221,7 +253,7 @@ function NoteModal({ text, theme, onSave, onCancel }: {
 
 // ── Definition popover ────────────────────────────────────────────────────────
 function DefinitionPopover({ entry, onClose, theme }: {
-  entry: DictEntry | "loading" | "not-found"; onClose: () => void; theme: typeof THEMES.sepia
+  entry: DictEntry | "loading" | "not-found" | "error"; onClose: () => void; theme: typeof THEMES.sepia
 }) {
   return (
     <div onClick={onClose} style={{
@@ -240,7 +272,13 @@ function DefinitionPopover({ entry, onClose, theme }: {
           <p style={{ color: theme.text, fontWeight: "bold", marginBottom: 4 }}>Not found</p>
           <p style={{ color: theme.arrow, fontSize: "0.9rem" }}>No dictionary entry for this word.</p>
         </>}
-        {entry !== "loading" && entry !== "not-found" && <>
+        {entry === "error" && <>
+          <p style={{ color: theme.text, fontWeight: "bold", marginBottom: 4 }}>Couldn&apos;t look this up</p>
+          <p style={{ color: theme.arrow, fontSize: "0.9rem" }}>
+            The dictionary didn&apos;t respond. Check your connection and try again in a moment.
+          </p>
+        </>}
+        {entry !== "loading" && entry !== "not-found" && entry !== "error" && <>
           <div style={{ display: "flex", alignItems: "baseline", gap: 10, marginBottom: 12 }}>
             <span style={{ fontSize: "1.2rem", fontWeight: "bold", color: theme.text }}>{entry.word}</span>
             {entry.phonetic && <span style={{ fontSize: "0.85rem", color: theme.arrow }}>{entry.phonetic}</span>}
@@ -331,9 +369,10 @@ function Reader() {
   const [loading,      setLoading]      = useState(true)
   const [page,         setPage]         = useState("")
   const [fullscreen,   setFullscreen]   = useState(false)
-  const [popover,      setPopover]      = useState<DictEntry | "loading" | "not-found" | null>(null)
+  const [popover,      setPopover]      = useState<DictEntry | "loading" | "not-found" | "error" | null>(null)
   const [selectedText, setSelectedText] = useState<string | null>(null)
-  const [noteMode,     setNoteMode]     = useState(false)  // NoteModal open
+  // NoteModal open → the passage (and its CFI) being annotated
+  const [noteFor,      setNoteFor]      = useState<{ text: string; cfi: string | null } | null>(null)
 
   // ── Scrubber — drag to seek WITHIN the current chapter ─────────────────────
   // The slider's full width maps to just the current chapter (left = first page,
@@ -373,6 +412,65 @@ function Reader() {
 
   // Fetch userId once on mount — needed for word lookup saving
   useEffect(() => { getUserId().then(id => { userIdRef.current = id }).catch(() => {}) }, [])
+
+  // ── Selection → action bar (polling) ────────────────────────────────────────
+  // epub.js renders each chapter in an iframe sandboxed WITHOUT allow-scripts
+  // (see allowScriptedContent below — that's a security requirement). WebKit,
+  // i.e. Safari and EVERY browser on iPhone, refuses to run event listeners
+  // inside such a document — even ones the parent page attached. So the old
+  // `selectionchange` listener (and epub.js's own "selected" event) silently
+  // never fired on iOS and the Define/Save bar never appeared.
+  //
+  // Reading the selection from the parent is still allowed, so we poll it.
+  // Calling getSelection() a few times a second is negligible work, and it
+  // behaves identically in every browser.
+  const lastSelTextRef = useRef("")        // last text the poller saw
+  const barTouchedAtRef = useRef(0)         // when the user last touched the bar
+
+  useEffect(() => {
+    const tick = () => {
+      const rendition = renditionRef.current
+      if (!rendition || document.hidden) return
+
+      let text = ""
+      let cfi: string | null = null
+      try {
+        for (const contents of rendition.getContents() as EpubContents[]) {
+          const sel = contents?.window?.getSelection?.()
+          const t = sel?.toString().trim() ?? ""
+          if (sel && t && sel.rangeCount > 0) {
+            text = t
+            try { cfi = contents.cfiFromRange?.(sel.getRangeAt(0)) ?? null } catch { cfi = null }
+            break
+          }
+        }
+      } catch { return /* views mid-render — try again next tick */ }
+
+      if (text === lastSelTextRef.current) return   // nothing changed
+      // A tap on the bar can collapse the book selection before the button's
+      // click fires — keep the bar up briefly so the tap isn't lost.
+      if (!text && Date.now() - barTouchedAtRef.current < 1000) return
+
+      lastSelTextRef.current = text
+      selectedCfiRef.current = text ? cfi : null
+      setSelectedText(text || null)
+    }
+    const id = setInterval(tick, 250)
+    return () => clearInterval(id)
+  }, [])
+
+  // Drop the in-book selection once an action is taken, so the native
+  // selection handles/callout go away and the bar doesn't linger.
+  const clearBookSelection = () => {
+    try {
+      for (const contents of renditionRef.current?.getContents() ?? []) {
+        contents?.window?.getSelection?.()?.removeAllRanges()
+      }
+    } catch { /* ignore */ }
+    lastSelTextRef.current = ""
+    barTouchedAtRef.current = 0
+    setSelectedText(null)
+  }
 
   // ── Load saved progress ─────────────────────────────────────────────────────
   useEffect(() => {
@@ -478,10 +576,8 @@ function Reader() {
     // Apply the persisted font size before the first page paints
     try { rendition.themes.fontSize(`${fontSizeRef.current}%`) } catch { /* ignore */ }
 
-    // Track the CFI range of the current selection — epub.js emits "selected"
-    // (debounced) whenever text is selected inside the iframe. Saved alongside
-    // the highlight so it can be repainted in-book on future opens.
-    rendition.on("selected", (cfiRange: string) => { selectedCfiRef.current = cfiRange })
+    // (Selection tracking — text + CFI — lives in the polling effect below, not
+    // in iframe event listeners, because Safari/iOS never fires those.)
 
     // Repaint this book's saved highlights. annotations.highlight() registers
     // the CFI on the annotations layer, so epub.js paints it whenever the
@@ -514,18 +610,6 @@ function Reader() {
         (() => { try { return (localStorage.getItem("reader_theme") as Theme) ?? "sepia" } catch { return "sepia" as Theme } })()
       ])
       doc.head.appendChild(style)
-
-      // Selection → action bar
-      let debounceTimer: ReturnType<typeof setTimeout>
-      doc.addEventListener("selectionchange", () => {
-        clearTimeout(debounceTimer)
-        debounceTimer = setTimeout(() => {
-          const sel  = contents.window.getSelection()
-          const text = sel?.toString().trim() ?? ""
-          if (text.length === 0) selectedCfiRef.current = null
-          setSelectedText(text.length > 0 ? text : null)
-        }, 300)
-      })
     })
 
     // Generate locations so relocated events carry a whole-book percentage
@@ -859,17 +943,19 @@ function Reader() {
       </div>
 
       {/* Selection bar */}
-      {selectedText && !popover && !noteMode && (
+      {selectedText && !popover && !noteFor && (
         <SelectionBar
           text={selectedText}
+          onTouch={() => { barTouchedAtRef.current = Date.now() }}
           onDefine={async () => {
-            const word = selectedText.trim().split(/\s+/)[0].replace(/[^a-zA-Z'-]/g, "")
-            setSelectedText(null)
+            const word = normalizeWord(selectedText)
+            clearBookSelection()
             setPopover("loading")
-            const entry = await fetchDefinition(word)
-            setPopover(entry ?? "not-found")
-            if (entry && bookId && userIdRef.current) {
-              upsertWordLookup(userIdRef.current, bookId, word, entry).catch(() => {})
+            const result = await fetchDefinition(word)
+            setPopover(result)
+            if (typeof result === "object" && bookId && userIdRef.current) {
+              upsertWordLookup(userIdRef.current, bookId, word, result)
+                .catch(err => console.warn("Saving word failed:", err))
             }
           }}
           onSave={() => {
@@ -882,32 +968,36 @@ function Reader() {
                 catch { /* ignore */ }
               }
             }
-            setSelectedText(null)
+            clearBookSelection()
           }}
-          onNote={() => setNoteMode(true)}
-          onCopy={() => { navigator.clipboard.writeText(selectedText).catch(() => {}); setSelectedText(null) }}
-          onDismiss={() => setSelectedText(null)}
+          onNote={() => {
+            // Snapshot the passage: focusing the note box can collapse the book
+            // selection (iOS), which would otherwise empty selectedText mid-note.
+            setNoteFor({ text: selectedText, cfi: selectedCfiRef.current })
+            clearBookSelection()
+          }}
+          onCopy={() => { navigator.clipboard.writeText(selectedText).catch(() => {}); clearBookSelection() }}
+          onDismiss={clearBookSelection}
         />
       )}
 
       {/* Note modal */}
-      {noteMode && selectedText && (
+      {noteFor && (
         <NoteModal
-          text={selectedText}
+          text={noteFor.text}
           theme={t}
           onSave={(note) => {
             if (bookId && userIdRef.current) {
-              const cfi = selectedCfiRef.current ?? undefined
-              saveHighlight(userIdRef.current, bookId, selectedText, note, cfi).catch(() => {})
+              const cfi = noteFor.cfi ?? undefined
+              saveHighlight(userIdRef.current, bookId, noteFor.text, note, cfi).catch(() => {})
               if (cfi) {
                 try { renditionRef.current?.annotations.highlight(cfi, {}, undefined, "hl", HIGHLIGHT_STYLE) }
                 catch { /* ignore */ }
               }
             }
-            setNoteMode(false)
-            setSelectedText(null)
+            setNoteFor(null)
           }}
-          onCancel={() => setNoteMode(false)}
+          onCancel={() => setNoteFor(null)}
         />
       )}
 

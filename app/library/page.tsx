@@ -156,59 +156,10 @@ function validateEpub(buffer: ArrayBuffer): { ok: true } | { ok: false; reason: 
     return { ok: false, reason: "Many chapters are missing from this EPUB — the file looks corrupted." }
   }
 
-  // 5. Table of contents — the book MUST have a usable, marked-up TOC.
-  //    Internet-Archive-style scans ship an empty <ol/> nav and a 0-entry NCX,
-  //    so chapters aren't navigable. We require a handful of real, named
-  //    entries (ignoring blank labels and generic "Page N" placeholders).
-  const GENERIC = /^(page\s*\d+|cover|title( page)?|contents?|toc)$/i
-  const countTocEntries = (entries: { label: string }[]) =>
-    entries.filter(e => {
-      const label = e.label.replace(/\s+/g, " ").trim()
-      return label.length > 0 && !GENERIC.test(label)
-    }).length
-
-  // Read a navigation file referenced in the manifest, given a predicate.
-  const readManifestFile = (pred: (item: string) => boolean): string | null => {
-    const itemRe = /<item\b[^>]*>/g
-    let it: RegExpExecArray | null
-    while ((it = itemRe.exec(opfXml)) !== null) {
-      if (!pred(it[0])) continue
-      const href = it[0].match(/\bhref=["']([^"']+)["']/)?.[1]
-      if (!href) continue
-      const full = href.startsWith("/") ? href.slice(1) : opfDir + href
-      const bytes = zip[full] ?? zip[decodeURIComponent(full)]
-      if (bytes) return strFromU8(bytes)
-    }
-    return null
-  }
-
-  let tocEntries = 0
-
-  // 5a. EPUB3 nav document (properties="nav") → <nav epub:type="toc"> anchors
-  const navXml = readManifestFile(item => /\bproperties=["'][^"']*\bnav\b[^"']*["']/.test(item))
-  if (navXml) {
-    const tocBlock = navXml.match(/<nav\b[^>]*epub:type=["'][^"']*\btoc\b[^"']*["'][^>]*>([\s\S]*?)<\/nav>/i)?.[1] ?? navXml
-    const anchors = [...tocBlock.matchAll(/<a\b[^>]*>([\s\S]*?)<\/a>/gi)]
-      .map(a => ({ label: a[1].replace(/<[^>]+>/g, " ") }))
-    tocEntries = countTocEntries(anchors)
-  }
-
-  // 5b. Fall back to the EPUB2 NCX (media-type application/x-dtbncx+xml)
-  if (tocEntries < 3) {
-    const ncxXml = readManifestFile(item => /media-type=["']application\/x-dtbncx\+xml["']/.test(item))
-    if (ncxXml) {
-      const labels = [...ncxXml.matchAll(/<navLabel>\s*<text>([\s\S]*?)<\/text>/gi)]
-        .map(l => ({ label: l[1] }))
-      tocEntries = Math.max(tocEntries, countTocEntries(labels))
-    }
-  }
-
-  if (tocEntries < 3) {
-    return {
-      ok: false,
-      reason: "This EPUB has no usable table of contents — its chapters aren't marked up, so it can't be navigated reliably.",
-    }
-  }
+  // NOTE: a table of contents is deliberately NOT required. Plenty of real
+  // books ship without one — short novels like Camus's "The Fall" are a single
+  // unbroken text — and epub.js reads the spine, not the TOC, so they render,
+  // paginate and save progress fine. The TOC panel is simply empty for them.
 
   return { ok: true }
 }

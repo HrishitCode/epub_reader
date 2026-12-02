@@ -14,7 +14,7 @@ app/
   library/page.tsx    # Book grid, upload + validation, catalog search, delete
   home/page.tsx       # Reader — themes, progress sync, selection bar, dictionary, notes
   vocabulary/page.tsx # Notebook — unified feed of words / highlights / notes
-  api/define/route.ts # Server proxy to the Free Dictionary API (validated input)
+  api/define/route.ts # Server proxy: Free Dictionary API → Wiktionary fallback (validated input)
   lib/supabase/
     client.ts         # Supabase client singleton (publishable key only)
     auth.ts           # signup(), login(), logout(), getExistingSession()
@@ -36,6 +36,7 @@ supabase/
 - The browser talks to Supabase with the **publishable key** — client-side `.eq('user_id', …)` filters are convenience, NOT security. **RLS policies are the enforcement layer**: keep `supabase/security-policies.sql` applied and update it whenever a table is added.
 - Never prefix server secrets with `NEXT_PUBLIC_` (that inlines them into browser JS). The secret key lives in `.env.local` as `SUPABASE_SECRET_API_KEY`, server-only.
 - `allowScriptedContent` in the reader must stay **false** — epubs are user-uploaded HTML and catalog books are shared across users; scripts in the epub iframe could reach the app origin and the Supabase session.
+  - Consequence: Safari/WebKit (= every iPhone browser) will NOT fire event listeners inside the epub iframe, even ones attached by the parent. Don't rely on `doc.addEventListener(...)` or epub.js events like `"selected"` for features — read iframe state from the parent instead (the selection bar polls `getSelection()` for this reason).
 - Catalog storage files are content-addressed and immutable (`upsert: false`; "already exists" treated as success). Never delete `catalog/` storage objects when a user removes a book — other libraries point at them.
 - The bucket is public-read by choice: anyone with a URL can download a book file, but cannot list, overwrite, or delete. Acceptable for now; switch to a private bucket + `createSignedUrl()` if book privacy starts to matter.
 
