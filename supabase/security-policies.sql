@@ -14,23 +14,24 @@
 -- ═══════════════════════════════════════════════════════════════════════════
 
 -- ── Books: strictly per-user ─────────────────────────────────────────────────
+-- user_id is a text column here (uuid in the other tables), so cast to compare.
 alter table public."Books" enable row level security;
 
 drop policy if exists "books_select_own" on public."Books";
 create policy "books_select_own" on public."Books"
-  for select using (auth.uid() = user_id);
+  for select using (auth.uid()::text = user_id::text);
 
 drop policy if exists "books_insert_own" on public."Books";
 create policy "books_insert_own" on public."Books"
-  for insert with check (auth.uid() = user_id);
+  for insert with check (auth.uid()::text = user_id::text);
 
 drop policy if exists "books_update_own" on public."Books";
 create policy "books_update_own" on public."Books"
-  for update using (auth.uid() = user_id) with check (auth.uid() = user_id);
+  for update using (auth.uid()::text = user_id::text) with check (auth.uid()::text = user_id::text);
 
 drop policy if exists "books_delete_own" on public."Books";
 create policy "books_delete_own" on public."Books"
-  for delete using (auth.uid() = user_id);
+  for delete using (auth.uid()::text = user_id::text);
 
 -- ── Catalog: shared read, authenticated insert, immutable ───────────────────
 -- Every logged-in user may read and add entries; nobody may update or delete
