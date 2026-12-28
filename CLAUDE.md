@@ -15,9 +15,14 @@ app/
   home/page.tsx       # Reader — themes, progress sync, selection bar, dictionary, notes
   vocabulary/page.tsx # Notebook — unified feed of words / highlights / notes
   wrapped/page.tsx    # Yearly recap — full-screen slides (time, fastest/slowest, top words…)
+  wrapped/share-dialog.tsx # Story preview → phone's share menu (or save image)
+  quiz/page.tsx       # 10-question quiz on saved words
   api/define/route.ts # Server proxy: Free Dictionary API → Wiktionary fallback (validated input)
   lib/readingTracker.ts # Counts reading time + text paged through (no React/epub.js imports)
   lib/wrapped.ts      # Pure stats: raw rows → numbers on the Wrapped page
+  lib/storyCard.ts    # Draws the 1080×1920 Instagram Story images on a canvas
+  lib/quiz.ts         # Picks words (missed ones more often), definitions and wrong answers
+  lib/sentence.ts     # Finds the sentence around a selected word
   lib/supabase/
     client.ts         # Supabase client singleton (publishable key only)
     auth.ts           # signup(), login(), logout(), getExistingSession()
@@ -26,6 +31,7 @@ app/
 supabase/
   security-policies.sql  # RLS + storage policies — run in Supabase SQL Editor
   wrapped.sql            # ReadingSessions, WordLookups, Books.finished_at (+ RLS, backfill)
+  quiz.sql               # QuizAnswers, WordLookups.sentence — run AFTER wrapped.sql, BEFORE deploying
 ```
 
 ## Supabase schema
@@ -33,7 +39,8 @@ supabase/
 - `Catalog` — shared, deduped books keyed by `file_hash` (SHA-256 of the epub bytes); files stored at `catalog/<hash>.epub`, covers at `catalog/covers/<hash>.jpg`
 - `Words` — one row per (user, word): definition JSON + total count
 - `WordBookStats` — per-(word, book) lookup counts
-- `WordLookups` — one dated row per lookup (the counters above can't be split by year)
+- `WordLookups` — one dated row per lookup (the counters above can't be split by year), with the `sentence` it was read in (for future fill-in-the-blank questions)
+- `QuizAnswers` — one row per quiz question answered; drives which words come up next
 - `ReadingSessions` — one row per sitting: `seconds` read, `chars_read`; speed = chars / time
 - `Highlights` — saved passages, optional `note`
 - Storage bucket `Test bucket` — public **read**; writes governed by storage policies (catalog files are insert-only/immutable; user files only under own `uid/` prefix)
@@ -51,7 +58,7 @@ supabase/
 2. ~~Kindle-like reader theme~~ ✅ (sepia + dark, persisted in `reader_theme` localStorage key)
 3. ~~Word definition on select~~ ✅ (selection bar → `/api/define` → popover; saved to Words; 🔊 pronunciation audio)
 4. ~~Reader/library polish~~ ✅ (font size controls, continue-reading card, progress bars, in-book highlight rendering via CFI, installable PWA)
-5. **Daily word quiz** — quiz the user on previously saved words from the Words table (next up)
+5. ~~Word quiz~~ ✅ (`/quiz`, from the Notebook). Next: fill-in-the-blank questions once enough lookups have a `sentence`
 6. Offline reading (extend `public/sw.js` to cache epub files) and/or private bucket + signed URLs
 7. (Notion integration — dropped by choice; export can be done locally instead)
 

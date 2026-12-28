@@ -130,6 +130,14 @@ function Notebook() {
                 {filterBook !== "all" ? ` in "${bookName(filterBook as number)}"` : ""}
               </p>
             </div>
+            <div style={{ display: "flex", gap: 8, flexShrink: 0 }}>
+            <button
+              onClick={() => router.push("/quiz")}
+              style={{ height: 36, padding: "0 16px", borderRadius: 999, border: "none",
+                cursor: "pointer", background: t.primaryBg, color: t.primaryText,
+                fontFamily: "Georgia, serif", fontSize: "0.88rem" }}>
+              Take a quiz
+            </button>
             {/* Dark / sepia toggle */}
             <button
               onClick={toggleTheme}
@@ -141,6 +149,7 @@ function Notebook() {
                 flexShrink: 0 }}>
               {theme === "sepia" ? "🌙" : "☀️"}
             </button>
+            </div>
           </div>
         </div>
 
@@ -337,7 +346,7 @@ function makeStyles(t: ThemePalette) {
     select: {
       padding: "8px 12px", fontSize: "0.82rem",
       border: `1px solid ${t.border}`, borderRadius: 8,
-      background: t.card, color: t.text,
+      background: t.card, color: t.text, maxWidth: "100%",
       fontFamily: "Georgia, serif", cursor: "pointer",
     } as React.CSSProperties,
     card: {

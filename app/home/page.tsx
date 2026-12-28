@@ -5,6 +5,7 @@ import React, { useState, useEffect, useCallback, useRef, Suspense } from 'react
 import { ReactReader, ReactReaderStyle } from 'react-reader'
 import { updateProgress, getProgress, getBookStartIndex, upsertWordLookup, saveHighlight, getBookHighlightCfis, saveReadingSession, markBookFinished } from '../lib/supabase/queries'
 import { getUserId } from '../lib/supabase/queries'
+import { sentenceFromRange } from '../lib/sentence'
 import { ReadingTracker, CHARS_PER_LOCATION } from '../lib/readingTracker'
 
 // SVG styles for the in-book highlight overlay (epub.js annotations layer)
@@ -410,6 +411,8 @@ function Reader() {
   const pctRef         = useRef<number | null>(null)
   // CFI range of the current text selection (from epub.js's "selected" event)
   const selectedCfiRef = useRef<string | null>(null)
+  // Sentence around the selection — read while it exists, saved with a lookup
+  const selectedSentenceRef = useRef<string | null>(null)
 
   // Fetch userId once on mount — needed for word lookup saving
   useEffect(() => { getUserId().then(id => { userIdRef.current = id }).catch(() => {}) }, [])
@@ -466,6 +469,7 @@ function Reader() {
 
       let text = ""
       let cfi: string | null = null
+      let sentence: string | null = null
       try {
         for (const contents of rendition.getContents() as EpubContents[]) {
           const sel = contents?.window?.getSelection?.()
@@ -473,6 +477,7 @@ function Reader() {
           if (sel && t && sel.rangeCount > 0) {
             text = t
             try { cfi = contents.cfiFromRange?.(sel.getRangeAt(0)) ?? null } catch { cfi = null }
+            try { sentence = sentenceFromRange(sel.getRangeAt(0)) } catch { sentence = null }
             break
           }
         }
@@ -485,6 +490,7 @@ function Reader() {
 
       lastSelTextRef.current = text
       selectedCfiRef.current = text ? cfi : null
+      selectedSentenceRef.current = text ? sentence : null
       setSelectedText(text || null)
     }
     const id = setInterval(tick, 250)
@@ -983,12 +989,13 @@ function Reader() {
           onTouch={() => { barTouchedAtRef.current = Date.now() }}
           onDefine={async () => {
             const word = normalizeWord(selectedText)
+            const sentence = selectedSentenceRef.current
             clearBookSelection()
             setPopover("loading")
             const result = await fetchDefinition(word)
             setPopover(result)
             if (typeof result === "object" && bookId && userIdRef.current) {
-              upsertWordLookup(userIdRef.current, bookId, word, result)
+              upsertWordLookup(userIdRef.current, bookId, word, result, sentence)
                 .catch(err => console.warn("Saving word failed:", err))
             }
           }}

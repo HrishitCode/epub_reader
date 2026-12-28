@@ -244,7 +244,7 @@ export const deleteBook = async (uid: string, bookId: number, bookUrl: string, c
 // This means "ephemeral" looked up in 3 books = 1 Words row + 3 WordBookStats rows.
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
-export const upsertWordLookup = async (userId: string, bookId: number, word: string, definition: any) => {
+export const upsertWordLookup = async (userId: string, bookId: number, word: string, definition: any, sentence?: string | null) => {
     const now = new Date().toISOString()
 
     // 1. Upsert global Words row ──────────────────────────────────────────────
@@ -273,10 +273,11 @@ export const upsertWordLookup = async (userId: string, bookId: number, word: str
     }
 
     // Dated event row — the counters above/below can't be split by year, this can
-    // (powers Wrapped). Needs supabase/wrapped.sql; a failure must not block saving.
+    // (powers Wrapped). `sentence` is where the word was read, kept for future quiz
+    // questions. Needs wrapped.sql + quiz.sql; a failure must not block saving.
     const { error: eventErr } = await supabase
         .from('WordLookups')
-        .insert({ user_id: userId, word_id: wordId, book_id: bookId, looked_up_at: now })
+        .insert({ user_id: userId, word_id: wordId, book_id: bookId, looked_up_at: now, sentence: sentence ?? null })
     if (eventErr) console.warn('WordLookups insert error:', eventErr.message)
 
     // 2. Upsert per-book WordBookStats row ────────────────────────────────────
@@ -511,6 +512,24 @@ export const getWrappedData = async (uid: string, year: number): Promise<Wrapped
             .eq('user_id', uid).order('id').range(a, b)),
     ])
     return { sessions, lookups, words, highlights, books }
+}
+
+// ── Word quiz (table: supabase/quiz.sql) ─────────────────────────────────────
+export type QuizAnswer = { word_id: number; correct: boolean }
+
+// Oldest first, so the last entry for a word is its most recent result.
+export const getQuizAnswers = async (uid: string): Promise<QuizAnswer[]> =>
+    fetchAllPages<QuizAnswer>((a, b) => supabase.from('QuizAnswers')
+        .select('word_id, correct')
+        .eq('user_id', uid).order('id').range(a, b))
+
+// Returns false if it couldn't be saved.
+export const saveQuizAnswer = async (uid: string, wordId: number, correct: boolean): Promise<boolean> => {
+    const { error } = await supabase
+        .from('QuizAnswers')
+        .insert({ user_id: uid, word_id: wordId, correct })
+    if (error) console.warn('saveQuizAnswer error:', error.message)
+    return !error
 }
 
 export const getBookUrl = async (path: string) => {
