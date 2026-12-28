@@ -4,10 +4,11 @@ import { useCallback, useEffect, useState } from "react"
 import { useRouter } from "next/navigation"
 import { getUserId, getWrappedData, type WrappedBook } from "../lib/supabase/queries"
 import { computeWrapped, defaultWrappedYear, formatDuration, type BookPace, type DayPart, type Wrapped } from "../lib/wrapped"
+import type { Cloth, StoryBlock, StoryCard } from "../lib/storyCard"
+import ShareDialog from "./share-dialog"
 
 // ── Slide colours ── each slide is a full-screen field, like a cloth book cover.
 // These are fixed in both themes: the colour is the design, not the app chrome.
-type Cloth = { bg: string; fg: string; accent: string }
 const CLOTH = {
   wine:    { bg: "#6b1f2a", fg: "#fbeee3", accent: "#f5b57a" },
   forest:  { bg: "#1e4a3b", fg: "#f1f3e4", accent: "#f0d27c" },
@@ -18,7 +19,8 @@ const CLOTH = {
   paper:   { bg: "#f2e6c9", fg: "#33241a", accent: "#8a3b1f" },
 } satisfies Record<string, Cloth>
 
-type Slide = { key: string; cloth: Cloth; body: React.ReactNode }
+// `story` is the shareable version of the slide; slides without one have no Share button
+type Slide = { key: string; cloth: Cloth; body: React.ReactNode; story?: StoryCard }
 
 const plural = (n: number, one: string, many = one + "s") => `${n.toLocaleString()} ${n === 1 ? one : many}`
 
@@ -78,6 +80,12 @@ function BookSlide({ label, book, children }: { label: string; book: WrappedBook
   )
 }
 
+// Shorthand for the blocks a story card is built from
+const big   = (text: string): StoryBlock => ({ kind: "text", text, size: "big", accent: true })
+const title = (text: string, maxLines?: number): StoryBlock => ({ kind: "text", text, size: "title", maxLines })
+const line  = (text: string, maxLines?: number): StoryBlock => ({ kind: "text", text, size: "body", maxLines })
+const covers = (...books: WrappedBook[]): StoryBlock => ({ kind: "covers", books })
+
 function paceText({ wpm, seconds }: BookPace) {
   return `About ${wpm.toLocaleString()} words a minute, over ${formatDuration(seconds)} of reading.`
 }
@@ -85,7 +93,8 @@ function paceText({ wpm, seconds }: BookPace) {
 // ── Which slides to show ── a slide with nothing to say is left out
 function buildSlides(w: Wrapped, year: number): Slide[] {
   const slides: Slide[] = []
-  const add = (key: string, cloth: Cloth, body: React.ReactNode) => slides.push({ key, cloth, body })
+  const add = (key: string, cloth: Cloth, body: React.ReactNode, blocks?: StoryBlock[]) =>
+    slides.push({ key, cloth, body, story: blocks && { cloth, blocks } })
 
   if (w.booksOpened > 0) {
     add("books", CLOTH.forest, <>
@@ -97,7 +106,11 @@ function buildSlides(w: Wrapped, year: number): Slide[] {
           {w.finished.slice(0, 4).map(b => <Cover key={b.id} book={b} className="w-16 sm:w-24" />)}
         </div>
       </>}
-    </>)
+    </>, [
+      big(String(w.booksOpened)),
+      title(w.booksOpened === 1 ? "book opened" : "books opened"),
+      ...(w.finished.length > 0 ? [line(`${w.finished.length} finished`), covers(...w.finished.slice(0, 4))] : []),
+    ])
   }
 
   if (w.totalSeconds >= 60) {
@@ -107,14 +120,21 @@ function buildSlides(w: Wrapped, year: number): Slide[] {
       <Title>reading, on {plural(w.daysRead, "day")}</Title>
       {w.longestStreak > 1 && <Text>Your longest streak was {w.longestStreak} days in a row.</Text>}
       {w.dayPart && <Text>{DAY_PART[w.dayPart.part]}: {Math.round(w.dayPart.share * 100)}% of your time.</Text>}
-    </>)
+    </>, [
+      line("I spent"),
+      big(formatDuration(w.totalSeconds)),
+      title("reading"),
+      line(`on ${plural(w.daysRead, "day")}${w.longestStreak > 1 ? `, with a ${w.longestStreak}-day streak` : ""}`),
+    ])
   }
 
   if (w.fastest && w.slowest) {
     add("fastest", CLOTH.scarlet,
-      <BookSlide label="Your fastest read" book={w.fastest.book}><Text>{paceText(w.fastest)}</Text></BookSlide>)
+      <BookSlide label="Your fastest read" book={w.fastest.book}><Text>{paceText(w.fastest)}</Text></BookSlide>,
+      [line("My fastest read"), covers(w.fastest.book), title(w.fastest.book.title ?? "Untitled"), line(`About ${w.fastest.wpm.toLocaleString()} words a minute`)])
     add("slowest", CLOTH.plum,
-      <BookSlide label="Your slowest read" book={w.slowest.book}><Text>{paceText(w.slowest)}</Text></BookSlide>)
+      <BookSlide label="Your slowest read" book={w.slowest.book}><Text>{paceText(w.slowest)}</Text></BookSlide>,
+      [line("My slowest read"), covers(w.slowest.book), title(w.slowest.book.title ?? "Untitled"), line(`About ${w.slowest.wpm.toLocaleString()} words a minute`)])
   } else {
     add("pace", CLOTH.scarlet, <>
       <Title>Your fastest and slowest reads aren&apos;t in yet</Title>
@@ -144,14 +164,25 @@ function buildSlides(w: Wrapped, year: number): Slide[] {
           ))}
         </ol>
       )}
-    </>)
+    </>, [
+      line("The word I looked up most"),
+      big(top.word),
+      ...(top.meaning ? [line(top.meaning, 4)] : []),
+      ...(rest.length > 0 ? [{ kind: "rows" as const, rows: rest.map((x): [string, string] => [x.word, `${x.count}×`]) }] : []),
+    ])
   }
 
   if (w.hardestBook) {
     add("hardest", CLOTH.wine,
       <BookSlide label="The book that sent you to the dictionary" book={w.hardestBook.book}>
         <Text>{plural(w.hardestBook.lookups, "lookup")} out of {w.totalLookups.toLocaleString()} in {year}.</Text>
-      </BookSlide>)
+      </BookSlide>,
+      [
+        line("The book that sent me to the dictionary"),
+        covers(w.hardestBook.book),
+        title(w.hardestBook.book.title ?? "Untitled"),
+        line(`${plural(w.hardestBook.lookups, "word lookup")}`),
+      ])
   }
 
   if (w.highlights > 0) {
@@ -164,7 +195,11 @@ function buildSlides(w: Wrapped, year: number): Slide[] {
       </Title>
       {w.notes > 0 && <Text>{plural(w.notes, "of them has", "of them have")} a note from you.</Text>}
       {w.mostHighlighted && <Text>Most came from <em>{w.mostHighlighted.book.title ?? "Untitled"}</em>.</Text>}
-    </>)
+    </>, [
+      big(w.highlights.toLocaleString()),
+      title(w.highlights === 1 ? "passage worth saving" : "passages worth saving"),
+      ...(w.mostHighlighted ? [covers(w.mostHighlighted.book), line(`Most from ${w.mostHighlighted.book.title ?? "Untitled"}`, 2)] : []),
+    ])
   }
 
   const facts: [string, string][] = []
@@ -186,7 +221,7 @@ function buildSlides(w: Wrapped, year: number): Slide[] {
         </div>
       ))}
     </dl>
-  </>)
+  </>, [title(`My ${year} in books`), { kind: "rows", rows: facts }])
   return slides
 }
 
@@ -199,6 +234,7 @@ export default function WrappedPage() {
   const [result, setResult] = useState<Result | null>(null)
   const [attempt, setAttempt] = useState(0)
   const [index, setIndex] = useState(0)
+  const [sharing, setSharing] = useState<StoryCard | null>(null)
 
   useEffect(() => {
     let stale = false
@@ -258,11 +294,12 @@ export default function WrappedPage() {
 
   const last = slides.length - 1
   const at = Math.min(index, last)
-  const { key, cloth, body } = slides[at]
+  const { key, cloth, body, story } = slides[at]
   const go = useCallback((delta: number) =>
     setIndex(i => Math.max(0, Math.min(last, i + delta))), [last])
 
   useEffect(() => {
+    if (sharing) return   // the share dialog handles its own keys
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "ArrowRight") go(1)
       else if (e.key === "ArrowLeft") go(-1)
@@ -270,7 +307,7 @@ export default function WrappedPage() {
     }
     window.addEventListener("keydown", onKey)
     return () => window.removeEventListener("keydown", onKey)
-  }, [go, router])
+  }, [go, router, sharing])
 
   // Tap the left third to go back, anywhere else to go forward
   const onTap = (e: React.MouseEvent<HTMLElement>) => {
@@ -311,12 +348,18 @@ export default function WrappedPage() {
             className="min-h-11 px-5 rounded-full border border-current/50 disabled:invisible">
             Back
           </button>
+          {story && (
+            <button onClick={() => setSharing(story)} className="min-h-11 px-5 rounded-full border border-current/50">
+              Share
+            </button>
+          )}
           <button onClick={() => at === last ? router.push("/library") : go(1)}
             className="min-h-11 px-7 rounded-full" style={{ background: cloth.fg, color: cloth.bg }}>
             {at === last ? "Done" : "Next"}
           </button>
         </nav>
       )}
+      {sharing && <ShareDialog key={key} card={sharing} year={year} onClose={() => setSharing(null)} />}
     </main>
   )
 }
