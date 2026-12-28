@@ -124,9 +124,10 @@ export const searchCatalog = async (query: string): Promise<CatalogEntry[]> => {
     return (data ?? []) as CatalogEntry[]
 }
 
-// Add an existing catalog book to a user's library — no file upload. Returns
-// false if the user already has it.
-export const addBookFromCatalog = async (uid: string, c: CatalogEntry): Promise<boolean> => {
+// Add an existing catalog book to a user's library — no file upload. `title` is
+// the user's own name for the book (defaults to the catalog's). Returns false
+// if the user already has it.
+export const addBookFromCatalog = async (uid: string, c: CatalogEntry, title?: string): Promise<boolean> => {
     const { data: existing } = await supabase
         .from('Books')
         .select('id')
@@ -140,11 +141,24 @@ export const addBookFromCatalog = async (uid: string, c: CatalogEntry): Promise<
         catalog_id: c.id,
         book_url: c.book_url,
         cover_url: c.cover_url,
-        title: c.title,
+        title: title ?? c.title,
         start_index: c.start_index,
     })
     if (error) throw new Error(error.message)
     return true
+}
+
+// Rename a book in the user's own library. The shared Catalog row is left alone
+// (it's immutable under RLS), so other readers keep their own names.
+export const renameBook = async (uid: string, bookId: number, title: string): Promise<void> => {
+    const { error } = await supabase
+        .from('Books')
+        .update({ title })
+        .eq('id', bookId)
+        .eq('user_id', uid)
+        .select('id')
+        .single()   // errors if no row matched, instead of silently doing nothing
+    if (error) throw new Error(error.message)
 }
 
 // Spine index where the actual reading material begins (past front matter).
@@ -257,6 +271,13 @@ export const upsertWordLookup = async (userId: string, bookId: number, word: str
         if (error || !inserted) { console.warn('Words insert error:', error?.message); return }
         wordId = inserted.id
     }
+
+    // Dated event row — the counters above/below can't be split by year, this can
+    // (powers Wrapped). Needs supabase/wrapped.sql; a failure must not block saving.
+    const { error: eventErr } = await supabase
+        .from('WordLookups')
+        .insert({ user_id: userId, word_id: wordId, book_id: bookId, looked_up_at: now })
+    if (eventErr) console.warn('WordLookups insert error:', eventErr.message)
 
     // 2. Upsert per-book WordBookStats row ────────────────────────────────────
     const { data: existingStat } = await supabase
@@ -400,6 +421,96 @@ export const getProgress = async (bookId: number): Promise<string | null> => {
         .single()
     if (error) return null
     return data?.progress ?? null
+}
+
+// Stamp the first time the reader got to the end; later re-reads don't move it.
+export const markBookFinished = async (bookId: number): Promise<void> => {
+    const { error } = await supabase
+        .from('Books')
+        .update({ finished_at: new Date().toISOString() })
+        .eq('id', bookId)
+        .is('finished_at', null)
+    if (error) console.warn('markBookFinished error:', error.message)
+}
+
+// ── Reading sessions & Wrapped (tables: supabase/wrapped.sql) ────────────────
+// First save inserts and returns the new row id; later saves update that row.
+// Returns null on failure so the tracker knows to retry.
+export const saveReadingSession = async (
+    uid: string,
+    bookId: number,
+    sessionId: number | null,
+    s: { started_at: string; seconds: number; chars_read: number }
+): Promise<number | null> => {
+    const { data, error } = sessionId === null
+        ? await supabase.from('ReadingSessions')
+            .insert({ user_id: uid, book_id: bookId, ...s }).select('id').single()
+        : await supabase.from('ReadingSessions')
+            .update({ seconds: s.seconds, chars_read: s.chars_read })
+            .eq('id', sessionId).eq('user_id', uid).select('id').single()
+    if (error) { console.warn('saveReadingSession error:', error.message); return null }
+    return data.id
+}
+
+export type SessionRow = { book_id: number; started_at: string; seconds: number; chars_read: number }
+export type LookupRow  = { word_id: number; book_id: number | null; looked_up_at: string }
+export type WrappedBook = {
+    id: number
+    title: string | null
+    cover_url: string | null
+    last_opened: string | null
+    finished_at: string | null
+}
+export type WrappedData = {
+    sessions: SessionRow[]
+    lookups: LookupRow[]
+    words: { id: number; word: string; definition: unknown }[]
+    highlights: { book_id: number; note: string | null }[]
+    books: WrappedBook[]
+}
+
+// The API returns at most 1000 rows per request, and a year of reading can
+// exceed that — keep asking for the next page until one comes back short.
+const PAGE_SIZE = 1000
+async function fetchAllPages<T>(
+    page: (from: number, to: number) => PromiseLike<{ data: unknown; error: { message: string } | null }>
+): Promise<T[]> {
+    const all: T[] = []
+    for (let from = 0; ; from += PAGE_SIZE) {
+        const { data, error } = await page(from, from + PAGE_SIZE - 1)
+        if (error) throw new Error(error.message)
+        const rows = (data ?? []) as T[]
+        all.push(...rows)
+        if (rows.length < PAGE_SIZE) return all
+    }
+}
+
+// Everything Wrapped needs for one calendar year (in the user's own timezone).
+export const getWrappedData = async (uid: string, year: number): Promise<WrappedData> => {
+    const start = new Date(year, 0, 1).toISOString()
+    const end   = new Date(year + 1, 0, 1).toISOString()
+
+    const [sessions, lookups, words, highlights, books] = await Promise.all([
+        fetchAllPages<SessionRow>((a, b) => supabase.from('ReadingSessions')
+            .select('book_id, started_at, seconds, chars_read')
+            .eq('user_id', uid).gte('started_at', start).lt('started_at', end)
+            .order('id').range(a, b)),
+        fetchAllPages<LookupRow>((a, b) => supabase.from('WordLookups')
+            .select('word_id, book_id, looked_up_at')
+            .eq('user_id', uid).gte('looked_up_at', start).lt('looked_up_at', end)
+            .order('id').range(a, b)),
+        fetchAllPages<WrappedData['words'][number]>((a, b) => supabase.from('Words')
+            .select('id, word, definition')
+            .eq('user_id', uid).order('id').range(a, b)),
+        fetchAllPages<WrappedData['highlights'][number]>((a, b) => supabase.from('Highlights')
+            .select('book_id, note')
+            .eq('user_id', uid).gte('created_at', start).lt('created_at', end)
+            .order('id').range(a, b)),
+        fetchAllPages<WrappedBook>((a, b) => supabase.from('Books')
+            .select('id, title, cover_url, last_opened, finished_at')
+            .eq('user_id', uid).order('id').range(a, b)),
+    ])
+    return { sessions, lookups, words, highlights, books }
 }
 
 export const getBookUrl = async (path: string) => {

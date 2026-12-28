@@ -11,10 +11,13 @@
 ```
 app/
   page.tsx            # Login / signup page (with "check your email" modal)
-  library/page.tsx    # Book grid, upload + validation, catalog search, delete
+  library/page.tsx    # Book grid, upload + validation, catalog search, naming/renaming, delete
   home/page.tsx       # Reader — themes, progress sync, selection bar, dictionary, notes
   vocabulary/page.tsx # Notebook — unified feed of words / highlights / notes
+  wrapped/page.tsx    # Yearly recap — full-screen slides (time, fastest/slowest, top words…)
   api/define/route.ts # Server proxy: Free Dictionary API → Wiktionary fallback (validated input)
+  lib/readingTracker.ts # Counts reading time + text paged through (no React/epub.js imports)
+  lib/wrapped.ts      # Pure stats: raw rows → numbers on the Wrapped page
   lib/supabase/
     client.ts         # Supabase client singleton (publishable key only)
     auth.ts           # signup(), login(), logout(), getExistingSession()
@@ -22,13 +25,16 @@ app/
   types/supabase.ts   # Generated Supabase types
 supabase/
   security-policies.sql  # RLS + storage policies — run in Supabase SQL Editor
+  wrapped.sql            # ReadingSessions, WordLookups, Books.finished_at (+ RLS, backfill)
 ```
 
 ## Supabase schema
-- `Books` — per-user library: `id`, `user_id`, `book_url`, `title`, `cover_url`, `start_index`, `progress` (epub CFI), `catalog_id` (FK → Catalog)
+- `Books` — per-user library: `id`, `user_id`, `book_url`, `title`, `cover_url`, `start_index`, `progress` (epub CFI), `catalog_id` (FK → Catalog), `finished_at` (first time past 95%). `title` is the user's own name for the book and may differ from the catalog's
 - `Catalog` — shared, deduped books keyed by `file_hash` (SHA-256 of the epub bytes); files stored at `catalog/<hash>.epub`, covers at `catalog/covers/<hash>.jpg`
 - `Words` — one row per (user, word): definition JSON + total count
 - `WordBookStats` — per-(word, book) lookup counts
+- `WordLookups` — one dated row per lookup (the counters above can't be split by year)
+- `ReadingSessions` — one row per sitting: `seconds` read, `chars_read`; speed = chars / time
 - `Highlights` — saved passages, optional `note`
 - Storage bucket `Test bucket` — public **read**; writes governed by storage policies (catalog files are insert-only/immutable; user files only under own `uid/` prefix)
 
@@ -57,7 +63,7 @@ supabase/
 - Destructive queries take `uid` and scope with `.eq('user_id', uid)` — belt-and-braces on top of RLS
 - Use `ArrayBuffer` when passing epub data between layers (Supabase Storage → react-reader)
 - Tailwind for new UI; the reader keeps inline styles (react-reader constraint)
-- Upload flow: validate epub structure (`validateEpub`) → SHA-256 hash → catalog lookup → upload only if new → add to user's library
+- Upload flow: validate epub structure (`validateEpub`) → SHA-256 hash → catalog lookup → user confirms/edits the title → upload only if new → add to user's library
 
 ## Known rough edges
 - `definition` is typed `any` in Words / queries.ts — needs a proper DictEntry type end-to-end

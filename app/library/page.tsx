@@ -6,7 +6,7 @@ import { unzipSync, strFromU8 } from "fflate"
 import {
   getBooks, getUserId, getBookUrl, deleteBook,
   sha256Hex, findCatalogByHash, uploadCatalogFile, uploadCatalogCover, insertCatalog,
-  searchCatalog, addBookFromCatalog, type CatalogEntry,
+  searchCatalog, addBookFromCatalog, renameBook, type CatalogEntry,
 } from "../lib/supabase/queries"
 import { logout } from "../lib/supabase/auth"
 import { PALETTE, readTheme, applyTheme, type Theme, type ThemePalette } from "../lib/theme"
@@ -19,6 +19,14 @@ type Book = {
   catalog_id: number | null
   progress_pct: number | null   // 0..1, written by the reader
   last_opened: string | null    // ISO timestamp of the last reader session
+}
+
+// An upload paused on the "Name this book" dialog. resolve(null) = cancelled.
+type NamePrompt = {
+  suggested: string
+  fileName: string
+  sharedHint: boolean   // this name will also be the public catalog title
+  resolve: (title: string | null) => void
 }
 
 type EpubMeta = { title: string; coverBlob: Blob | null }
@@ -40,7 +48,10 @@ function extractEpubMeta(buffer: ArrayBuffer, fallbackTitle: string): EpubMeta {
 
     // 3. Extract title
     const titleMatch = opfXml.match(/<dc:title[^>]*>([^<]+)<\/dc:title>/)
-    const title = titleMatch?.[1]?.trim() || fallbackTitle
+    // Titles are XML text, so "Pride &amp; Prejudice" needs its entities decoded
+    const rawTitle = titleMatch?.[1]?.trim()
+    const title = (rawTitle && new DOMParser()
+      .parseFromString(rawTitle, "text/html").body.textContent?.trim()) || fallbackTitle
 
     // 4. Find cover image path
     //    Epubs store the cover in one of two ways — check both
@@ -280,6 +291,8 @@ function Library() {
   const [theme, setTheme] = useState<Theme>("sepia")
   const [invalidMsg, setInvalidMsg] = useState<string | null>(null)   // corrupted-epub modal
   const [pendingDelete, setPendingDelete] = useState<Book | null>(null) // delete-confirm modal
+  const [namePrompt, setNamePrompt] = useState<NamePrompt | null>(null)  // naming an upload
+  const [renaming, setRenaming] = useState<Book | null>(null)            // renaming an existing book
   // Catalog search
   const [searchOpen, setSearchOpen] = useState(false)
   const [searchQuery, setSearchQuery] = useState("")
@@ -324,6 +337,31 @@ function Library() {
       setError("Could not delete book. Please try again.")
     } finally {
       setDeletingId(null)
+    }
+  }
+
+  // ── Naming ──────────────────────────────────────────────────────────────────
+  // Opens the naming dialog and waits for the answer, so handleUpload can read
+  // top to bottom: `const title = await askForTitle(…)`.
+  const askForTitle = (p: Omit<NamePrompt, "resolve">) =>
+    new Promise<string | null>(resolve => setNamePrompt({ ...p, resolve }))
+
+  const answerNamePrompt = (title: string | null) => {
+    namePrompt?.resolve(title)
+    setNamePrompt(null)
+  }
+
+  const handleRename = async (title: string) => {
+    const book = renaming
+    if (!book || !uid) return
+    setRenaming(null)
+    if (title === book.title) return
+    setError(null)
+    try {
+      await renameBook(uid, book.id, title)
+      setBooks(prev => prev.map(b => b.id === book.id ? { ...b, title } : b))
+    } catch {
+      setError(`Could not rename "${book.title ?? "this book"}". Please try again.`)
     }
   }
 
@@ -386,11 +424,27 @@ function Library() {
       const hash = await sha256Hex(buffer)
       let catalog = await findCatalogByHash(hash)
 
-      // 3. Not in the catalog yet → store the file once + create a catalog entry.
+      if (catalog && ownedCatalogIds.has(catalog.id)) {
+        const mine = books.find(b => b.catalog_id === catalog!.id)
+        setError(`This file is already in your library as "${mine?.title ?? "Untitled"}".`)
+        return
+      }
+
+      // 3. Let the user confirm or fix the name — the title inside an epub is
+      //    often wrong. Asked before uploading, so cancelling leaves nothing behind.
+      const fileName = file.name.replace(/\.epub$/i, "")
+      const meta = catalog ? null : extractEpubMeta(buffer, fileName)
+      setUploadStatus("Waiting for a name…")
+      const title = await askForTitle({
+        suggested: meta?.title ?? catalog?.title ?? fileName,
+        fileName,
+        sharedHint: !catalog,
+      })
+      if (title === null) return
+
+      // 4. Not in the catalog yet → store the file once + create a catalog entry.
       if (!catalog) {
-        setUploadStatus("Reading book info…")
-        const fallback = file.name.replace(".epub", "")
-        const { title, coverBlob } = extractEpubMeta(buffer, fallback)
+        const coverBlob = meta?.coverBlob
         const startIndex = detectBodyStart(buffer)
 
         setUploadStatus("Uploading book…")
@@ -415,11 +469,11 @@ function Library() {
         })
       }
 
-      // 4. Add the (new or existing) catalog book to this user's library.
+      // 5. Add the (new or existing) catalog book to this user's library.
       setUploadStatus("Saving…")
-      const added = await addBookFromCatalog(uid, catalog)
+      const added = await addBookFromCatalog(uid, catalog, title)
       if (!added) {
-        setError(`"${catalog.title ?? "This book"}" is already in your library.`)
+        setError(`"${title}" is already in your library.`)
       }
 
       const updated = await getBooks(uid)
@@ -496,6 +550,13 @@ function Library() {
             >
               🔍 Search catalog
             </button>
+            <button
+              onClick={() => router.push("/wrapped")}
+              className="flex items-center justify-center w-full sm:w-auto px-4 py-2.5 rounded-lg text-sm font-medium border transition-colors"
+              style={{ borderColor: t.border, color: t.text, background: t.surface }}
+            >
+              🎁 Wrapped
+            </button>
           </div>
         </header>
 
@@ -559,6 +620,17 @@ function Library() {
                   title="Remove from library"
                 >
                   {deletingId === book.id ? "…" : "✕"}
+                </button>
+
+                {/* Rename button — mirrors the delete button on the other corner */}
+                <button
+                  onClick={() => setRenaming(book)}
+                  className="absolute top-1 left-1 z-10 w-7 h-7 rounded-full text-xs flex items-center justify-center sm:opacity-0 sm:group-hover:opacity-100 sm:focus-visible:opacity-100 transition-opacity"
+                  style={{ background: t.primaryBg, color: t.primaryText }}
+                  title="Rename book"
+                  aria-label={`Rename ${book.title ?? "Untitled"}`}
+                >
+                  ✎
                 </button>
 
                 {/* Book cover — clicking opens the reader */}
@@ -684,6 +756,33 @@ function Library() {
         </div>
       )}
 
+      {/* ── Name a new upload / rename an existing book ───────────────────── */}
+      {namePrompt && (
+        <TitleModal
+          heading="Name this book"
+          initial={namePrompt.suggested}
+          fileName={namePrompt.fileName}
+          hint={namePrompt.sharedHint
+            ? "This is the first copy in the shared catalog, so other readers will find it under this name."
+            : undefined}
+          saveLabel="Add book"
+          onSave={answerNamePrompt}
+          onCancel={() => answerNamePrompt(null)}
+          t={t}
+        />
+      )}
+      {renaming && (
+        <TitleModal
+          heading="Rename book"
+          initial={renaming.title ?? ""}
+          hint="Only changes the name in your library."
+          saveLabel="Save name"
+          onSave={handleRename}
+          onCancel={() => setRenaming(null)}
+          t={t}
+        />
+      )}
+
       {/* ── Corrupted-EPUB modal ──────────────────────────────────────────── */}
       {invalidMsg && (
         <ModalOverlay onClose={() => setInvalidMsg(null)} t={t}>
@@ -769,6 +868,76 @@ function ModalOverlay({ children, onClose, t }: {
         {children}
       </div>
     </div>
+  )
+}
+
+// Title editor, shared by the upload flow and the rename button.
+function TitleModal({ heading, initial, fileName, hint, saveLabel, onSave, onCancel, t }: {
+  heading: string
+  initial: string
+  fileName?: string   // offered as a one-tap alternative when it differs
+  hint?: string
+  saveLabel: string
+  onSave: (title: string) => void
+  onCancel: () => void
+  t: ThemePalette
+}) {
+  const [title, setTitle] = useState(initial)
+  const clean = title.trim().replace(/\s+/g, " ")
+  return (
+    <ModalOverlay onClose={onCancel} t={t}>
+      <form
+        className="text-left"
+        onSubmit={e => { e.preventDefault(); if (clean) onSave(clean) }}
+        onKeyDown={e => { if (e.key === "Escape") onCancel() }}
+      >
+        <label htmlFor="book-title" className="block text-lg font-serif mb-3" style={{ color: t.text }}>
+          {heading}
+        </label>
+        <input
+          id="book-title"
+          autoFocus
+          onFocus={e => e.target.select()}
+          type="text"
+          value={title}
+          maxLength={200}
+          onChange={e => setTitle(e.target.value)}
+          placeholder="Book title"
+          // 16px: iOS zooms the page when focusing anything smaller
+          className="w-full px-3 py-2.5 rounded-lg text-base font-serif"
+          style={{ background: t.bg, border: `1px solid ${t.border}`, color: t.text }}
+        />
+        {fileName && fileName !== title && (
+          <button
+            type="button"
+            onClick={() => setTitle(fileName)}
+            className="block max-w-full truncate text-sm mt-2 underline underline-offset-2"
+            style={{ color: t.muted }}
+          >
+            Use file name: {fileName}
+          </button>
+        )}
+        {hint && <p className="text-xs mt-3 leading-relaxed" style={{ color: t.muted }}>{hint}</p>}
+        <div className="flex gap-3 mt-6">
+          <button
+            type="button"
+            onClick={onCancel}
+            className="flex-1 py-2.5 rounded-lg text-sm font-medium border transition-colors"
+            style={{ borderColor: t.border, color: t.muted, background: "transparent" }}
+          >
+            Cancel
+          </button>
+          <button
+            type="submit"
+            disabled={!clean}
+            className="flex-1 py-2.5 rounded-lg text-sm font-medium transition-colors disabled:opacity-50"
+            style={{ background: t.primaryBg, color: t.primaryText }}
+          >
+            {saveLabel}
+          </button>
+        </div>
+      </form>
+    </ModalOverlay>
   )
 }
 

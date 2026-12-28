@@ -3,8 +3,9 @@
 import { useSearchParams, useRouter } from 'next/navigation'
 import React, { useState, useEffect, useCallback, useRef, Suspense } from 'react'
 import { ReactReader, ReactReaderStyle } from 'react-reader'
-import { updateProgress, getProgress, getBookStartIndex, upsertWordLookup, saveHighlight, getBookHighlightCfis } from '../lib/supabase/queries'
+import { updateProgress, getProgress, getBookStartIndex, upsertWordLookup, saveHighlight, getBookHighlightCfis, saveReadingSession, markBookFinished } from '../lib/supabase/queries'
 import { getUserId } from '../lib/supabase/queries'
+import { ReadingTracker, CHARS_PER_LOCATION } from '../lib/readingTracker'
 
 // SVG styles for the in-book highlight overlay (epub.js annotations layer)
 const HIGHLIGHT_STYLE = { fill: "#e9b44c", "fill-opacity": "0.3", "mix-blend-mode": "multiply" }
@@ -413,6 +414,37 @@ function Reader() {
   // Fetch userId once on mount — needed for word lookup saving
   useEffect(() => { getUserId().then(id => { userIdRef.current = id }).catch(() => {}) }, [])
 
+  // ── Reading time & speed (for Wrapped) ──────────────────────────────────────
+  // The tracker does the counting; this just feeds it the clock and saves every
+  // 30 s. A closing tab can cut off the last save, so at most ~30 s is lost.
+  const trackerRef = useRef<ReadingTracker | null>(null)
+  useEffect(() => {
+    if (!bookId) return
+    const tracker = new ReadingTracker({
+      save: async (id, totals) =>
+        userIdRef.current ? saveReadingSession(userIdRef.current, bookId, id, totals) : null,
+      onFinished: () => { markBookFinished(bookId).catch(() => {}) },
+    })
+    trackerRef.current = tracker
+
+    const onVisibility = () => {
+      // Going hidden: the time up to now counts. Coming back: the gap doesn't.
+      tracker.tick(document.hidden)
+      if (document.hidden) tracker.flush()
+    }
+    const tickId  = setInterval(() => tracker.tick(!document.hidden), 5000)
+    const flushId = setInterval(() => tracker.flush(), 30_000)
+    document.addEventListener("visibilitychange", onVisibility)
+    return () => {
+      clearInterval(tickId)
+      clearInterval(flushId)
+      document.removeEventListener("visibilitychange", onVisibility)
+      tracker.tick(!document.hidden)
+      tracker.flush()
+      trackerRef.current = null
+    }
+  }, [bookId])
+
   // ── Selection → action bar (polling) ────────────────────────────────────────
   // epub.js renders each chapter in an iframe sandboxed WITHOUT allow-scripts
   // (see allowScriptedContent below — that's a security requirement). WebKit,
@@ -616,11 +648,12 @@ function Reader() {
     // (without this, loc.start.percentage is always 0). Runs async in the
     // background; progress saves just omit pct until it's ready.
     rendition.book?.ready
-      ?.then(() => rendition.book.locations.generate(1000))
+      ?.then(() => rendition.book.locations.generate(CHARS_PER_LOCATION))
       .then(() => {
         // Locations are ready → cfiFromPercentage() now works, so the scrubber
         // can seek. Seed the thumb from the current page so it doesn't sit at 0.
         setSeekable(true)
+        trackerRef.current?.setLocations(rendition.book.locations)
         try {
           const cfi = locationRef.current
           if (typeof cfi === "string" && cfi.length > 0) {
@@ -665,6 +698,7 @@ function Reader() {
     rendition.on("relocated", (loc: any) => {
       const { displayed } = loc.start
       setPage(`${displayed.page} / ${displayed.total}`)
+      trackerRef.current?.pageChanged(loc.start.cfi, loc.end?.cfi ?? loc.start.cfi)
       const pct = loc.start.percentage
       // Keep the scrubber in sync with wherever we actually landed — including
       // chapter jumps from the TOC. (pctRef keeps the >0 guard so a spurious 0
